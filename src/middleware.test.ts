@@ -9,6 +9,9 @@ import { NextRequest } from "next/server";
 //                      of the test is that these must survive onto whatever
 //                      response the middleware returns — including redirects.
 let mockUser: { id: string } | null = null;
+// `mockAuthError` — error getUser() returns; `mockThrow` — error it throws.
+let mockAuthError: { code: string } | null = null;
+let mockThrow: unknown = null;
 let refreshedCookies: Array<{
   name: string;
   value: string;
@@ -29,7 +32,8 @@ vi.mock("@supabase/ssr", () => ({
       // pushes the new cookies through setAll() before resolving.
       getUser: async () => {
         if (refreshedCookies.length) opts.cookies.setAll(refreshedCookies);
-        return { data: { user: mockUser } };
+        if (mockThrow) throw mockThrow;
+        return { data: { user: mockUser }, error: mockAuthError };
       },
     },
   }),
@@ -42,6 +46,8 @@ beforeEach(() => {
   process.env.NEXT_PUBLIC_SUPABASE_URL = "https://test.supabase.co";
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "anon-key";
   mockUser = null;
+  mockAuthError = null;
+  mockThrow = null;
   refreshedCookies = [];
 });
 
@@ -109,5 +115,45 @@ describe("middleware — refreshed auth cookies survive redirects", () => {
     // No redirect — the normal NextResponse.next() already carries cookies.
     expect(res.headers.get("location")).toBeNull();
     expect(res.cookies.get(ROTATED.name)?.value).toBe(ROTATED.value);
+  });
+});
+
+describe("middleware — dead refresh token is cleared", () => {
+  const deadRequest = (path: string) =>
+    new NextRequest(`https://app.test${path}`, {
+      headers: {
+        cookie:
+          "sb-test-auth-token.0=stale0; sb-test-auth-token.1=stale1; other=keep",
+      },
+    });
+
+  it("expires the auth cookies when getUser() returns refresh_token_not_found", async () => {
+    mockAuthError = { code: "refresh_token_not_found" };
+
+    const res = await middleware(deadRequest("/dashboard"));
+
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toContain("/login");
+    for (const name of ["sb-test-auth-token.0", "sb-test-auth-token.1"]) {
+      expect(res.cookies.get(name)?.value).toBe("");
+      expect(res.cookies.get(name)?.maxAge).toBe(0);
+    }
+    expect(res.cookies.get("other")).toBeUndefined();
+  });
+
+  it("treats a thrown refresh_token_not_found as logged out instead of crashing", async () => {
+    mockThrow = Object.assign(new Error("Invalid Refresh Token"), {
+      code: "refresh_token_not_found",
+    });
+
+    const res = await middleware(deadRequest("/"));
+
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.cookies.get("sb-test-auth-token.0")?.maxAge).toBe(0);
+  });
+
+  it("still surfaces unrelated errors", async () => {
+    mockThrow = new Error("network down");
+    await expect(middleware(deadRequest("/"))).rejects.toThrow("network down");
   });
 });

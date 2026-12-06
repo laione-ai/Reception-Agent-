@@ -1,6 +1,20 @@
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 
+// Supabase session cookie, including chunked parts: sb-<ref>-auth-token(.N)
+const AUTH_COOKIE_RE = /^sb-.+-auth-token(\.\d+)?$/
+
+const DEAD_SESSION_CODES = new Set([
+  'refresh_token_not_found',
+  'refresh_token_already_used',
+  'session_not_found',
+])
+
+function isDeadSessionError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === 'string' && DEAD_SESSION_CODES.has(code)
+}
+
 export async function middleware(request: NextRequest) {
   let supabaseResponse = NextResponse.next({ request })
 
@@ -23,7 +37,30 @@ export async function middleware(request: NextRequest) {
     }
   )
 
-  const { data: { user } } = await supabase.auth.getUser()
+  // A refresh token the auth server no longer knows (session revoked by
+  // "sign out everywhere", user deleted, DB reset, session time-box, …)
+  // makes getUser() fail with refresh_token_not_found. Depending on the
+  // auth-js path this is either returned or thrown. Either way the cookie
+  // is dead: treat the request as logged-out and expire the cookie
+  // ourselves so the browser stops replaying it on every request.
+  let user: Awaited<ReturnType<typeof supabase.auth.getUser>>['data']['user'] = null
+  let deadSession = false
+  try {
+    const { data, error } = await supabase.auth.getUser()
+    user = data.user
+    deadSession = isDeadSessionError(error)
+  } catch (error) {
+    if (!isDeadSessionError(error)) throw error
+    deadSession = true
+  }
+
+  if (deadSession) {
+    request.cookies.getAll().forEach(({ name }) => {
+      if (AUTH_COOKIE_RE.test(name)) {
+        supabaseResponse.cookies.set(name, '', { path: '/', maxAge: 0 })
+      }
+    })
+  }
 
   // getUser() transparently refreshes an expired access token, which
   // ROTATES the refresh token and writes the new cookies onto
@@ -79,7 +116,7 @@ export async function middleware(request: NextRequest) {
 
   // API routes that need auth (not webhooks)
   if (!user && request.nextUrl.pathname.startsWith('/api/whatsapp/') &&
-      !request.nextUrl.pathname.includes('/webhook')) {
+    !request.nextUrl.pathname.includes('/webhook')) {
     return withRefreshedCookies(
       NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     )
